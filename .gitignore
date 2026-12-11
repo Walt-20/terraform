@@ -27,3 +27,8 @@ override.tf.json
 .terraformrc
 terraform.rc
 
+
+# Private keys and saved plans
+*.key
+*.pem
+tfplan

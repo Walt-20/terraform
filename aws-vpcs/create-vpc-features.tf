@@ -192,3 +192,117 @@ resource "aws_vpc_security_group_ingress_rule" "mysql_from_app_sg" {
   referenced_security_group_id = aws_security_group.WebServerSG.id
   description                  = "Allow MySQL from source security group"
 }
+
+variable "my_ip" {
+  description = "Your public IP, allowed to SSH to the web server (set in terraform.tfvars)"
+  type        = string
+}
+
+resource "aws_vpc_security_group_ingress_rule" "ssh_from_my_ip" {
+  security_group_id = aws_security_group.WebServerSG.id
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = "${var.my_ip}/32"
+  description       = "Allow SSH from my IP only"
+}
+
+// DB is in a private subnet: SSH to it by jumping through the web server
+resource "aws_vpc_security_group_ingress_rule" "db_ssh_from_web" {
+  security_group_id            = aws_security_group.DBServerSG.id
+  ip_protocol                  = "tcp"
+  from_port                    = 22
+  to_port                      = 22
+  referenced_security_group_id = aws_security_group.WebServerSG.id
+  description                  = "Allow SSH from web servers only"
+}
+
+// Terraform removes AWS's default allow-all egress rule, so add it back
+resource "aws_vpc_security_group_egress_rule" "web_all_out" {
+  security_group_id = aws_security_group.WebServerSG.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+  description       = "Allow all outbound traffic"
+}
+
+resource "aws_vpc_security_group_egress_rule" "db_all_out" {
+  security_group_id = aws_security_group.DBServerSG.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+  description       = "Allow all outbound traffic (via NAT)"
+}
+
+// okay let's create a key pair to access the instance now
+resource "tls_private_key" "vpc_tutorial" {
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+resource "aws_key_pair" "vpc_tutorial" {
+  key_name   = "vpc-tutorial-key"
+  public_key = tls_private_key.vpc_tutorial.public_key_openssh
+}
+
+resource "local_sensitive_file" "vpc_tutorial_pem" {
+  content         = tls_private_key.vpc_tutorial.private_key_pem
+  filename        = "${path.module}/vpc-tutorial-key.pem"
+  file_permission = 0400
+}
+
+data "aws_ami" "amazon_linux_2" {
+  most_recent = true
+  owners      = ["amazon"]
+
+  filter {
+    name   = "name"
+    values = ["amzn2-ami-hvm-*-x86_64-gp2"]
+  }
+
+  filter {
+    name   = "state"
+    values = ["available"]
+  }
+}
+
+resource "aws_instance" "web_server" {
+  ami                         = data.aws_ami.amazon_linux_2.id
+  instance_type               = "t2.micro"
+  key_name                    = aws_key_pair.vpc_tutorial.key_name
+  subnet_id                   = aws_subnet.public_subnet_az1.id
+  vpc_security_group_ids      = [aws_security_group.WebServerSG.id]
+  associate_public_ip_address = true
+
+  user_data = <<-EOF
+    #!/bin/bash
+    yum update -y
+    yum install -y httpd
+    systemctl start httpd
+    systemctl enable httpd
+    echo "<h1>Hello from $(hostname -f)</h1>" > /var/www/html/index.html
+  EOF
+
+  tags = {
+    Name = "WebServer"
+  }
+}
+
+resource "aws_instance" "db_server" {
+  ami                    = data.aws_ami.amazon_linux_2.id
+  count                  = 1
+  instance_type          = "t2.micro"
+  key_name               = aws_key_pair.vpc_tutorial.key_name
+  subnet_id              = aws_subnet.private_subnet_az1.id
+  vpc_security_group_ids = [aws_security_group.DBServerSG.id]
+
+  user_data = <<-EOF
+    #!/bin/bash
+    yum update -y
+    yum install -y mariadb-server
+    systemctl start mariadb
+    systemctl enable mariadb
+  EOF
+
+  tags = {
+    Name = "DBServer"
+  }
+}
