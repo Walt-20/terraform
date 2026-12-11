@@ -29,7 +29,7 @@ resource "aws_subnet" "public_subnet_az1" {
   map_public_ip_on_launch = true
 
   tags = {
-    Name = "Public-Sbunet-AZ1"
+    Name = "Public-Subnet-AZ1"
   }
 }
 
@@ -40,7 +40,7 @@ resource "aws_subnet" "public_subnet_az2" {
   map_public_ip_on_launch = true
 
   tags = {
-    Name = "Public-Sbunet-AZ2"
+    Name = "Public-Subnet-AZ2"
   }
 }
 
