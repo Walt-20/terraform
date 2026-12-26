@@ -1,19 +1,23 @@
-// Highly available, multi-tiered VPC
+// Multi-tiered VPC with RDS Multi-AZ and a scaling policy
 //
-// Builds on ../aws-vpcs, which had two single points of failure: one NAT gateway
-// and one public web server. Here every tier except the database spans two
-// Availability Zones (AZs).
+// Builds on ../multi-tiered-vpc, which had one single point of failure left: a
+// MariaDB server in us-east-1a. Here RDS runs the database with a standby in the
+// second Availability Zone (AZ), and the app tier grows and shrinks with load.
 //
 // How a request flows:
 //   visitor -> internet gateway -> load balancer (public subnets)
-//           -> app servers (private subnets) -> database (private subnet)
+//           -> app servers (private subnets) -> RDS primary (private subnet)
+//
+// How the passwords flow (none of them reach Terraform state or user data):
+//   admin login -> made by RDS, kept in Secrets Manager, read by the setup server
+//   app login   -> made by the setup server, read by the app servers
 //
 // How the private servers reach out:
 //   S3 traffic      -> S3 gateway endpoint (free)
 //   everything else -> the NAT gateway in the same AZ -> internet gateway
 //
-// Cost warning: the NAT gateways, load balancer and public IPv4 addresses bill by
-// the hour even when idle. Run `terraform destroy` when you are done.
+// Cost warning: the NAT gateways, load balancer, public IPv4 addresses and both
+// database instances bill by the hour even when idle. Run `terraform destroy` when you are done.
 
 terraform {
   required_version = ">=1.5.0"
@@ -249,6 +253,7 @@ resource "aws_vpc_endpoint" "s3" {
 
 // ---------------------------------------------------------------------------
 // Chained security groups: internet -> ALB-SG -> AppServerSG -> DBServerSG
+//                                                 DBSetupSG  -> DBServerSG
 //
 // Each tier accepts traffic only from the tier in front of it. The rules name a
 // security group instead of an IP range, so they keep working as Auto Scaling
@@ -285,6 +290,17 @@ resource "aws_security_group" "DBServerSG" {
   }
 }
 
+// Worn by the setup server that creates the table. Nothing may connect to it.
+resource "aws_security_group" "DBSetupSG" {
+  name        = "DBSetupSG"
+  description = "Security Group for the one-time database setup server"
+  vpc_id      = aws_vpc.my_vpc.id
+
+  tags = {
+    Name = "DBSetupSG"
+  }
+}
+
 // Link 1: the load balancer is the only thing open to the internet
 resource "aws_vpc_security_group_ingress_rule" "alb_http_80" {
   security_group_id = aws_security_group.ALB-SG.id
@@ -305,7 +321,7 @@ resource "aws_vpc_security_group_ingress_rule" "app_http_from_alb" {
   description                  = "Allow HTTP from the load balancer only"
 }
 
-// Link 3: the database accepts MySQL only from app servers
+// Link 3: the database accepts MySQL only from app servers and the setup server
 resource "aws_vpc_security_group_ingress_rule" "mysql_from_app_sg" {
   security_group_id            = aws_security_group.DBServerSG.id
   ip_protocol                  = "tcp"
@@ -313,6 +329,15 @@ resource "aws_vpc_security_group_ingress_rule" "mysql_from_app_sg" {
   to_port                      = 3306
   referenced_security_group_id = aws_security_group.AppServerSG.id
   description                  = "Allow MySQL from app servers only"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "mysql_from_setup_sg" {
+  security_group_id            = aws_security_group.DBServerSG.id
+  ip_protocol                  = "tcp"
+  from_port                    = 3306
+  to_port                      = 3306
+  referenced_security_group_id = aws_security_group.DBSetupSG.id
+  description                  = "Allow MySQL from the setup server"
 }
 
 // Outbound rules. AWS normally allows all outbound traffic, but Terraform removes
@@ -328,7 +353,8 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_app" {
   description                  = "Allow HTTP to app servers only"
 }
 
-// App and database servers download packages at boot. "-1" means every protocol.
+// App and setup servers download packages at boot. "-1" means every protocol.
+// The database gets no outbound rule: RDS never starts a connection of its own.
 resource "aws_vpc_security_group_egress_rule" "app_all_out" {
   security_group_id = aws_security_group.AppServerSG.id
   ip_protocol       = "-1"
@@ -336,8 +362,8 @@ resource "aws_vpc_security_group_egress_rule" "app_all_out" {
   description       = "Allow all outbound traffic (via NAT)"
 }
 
-resource "aws_vpc_security_group_egress_rule" "db_all_out" {
-  security_group_id = aws_security_group.DBServerSG.id
+resource "aws_vpc_security_group_egress_rule" "setup_all_out" {
+  security_group_id = aws_security_group.DBSetupSG.id
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
   description       = "Allow all outbound traffic (via NAT)"
@@ -389,7 +415,212 @@ resource "aws_lb_listener" "http" {
 }
 
 // ---------------------------------------------------------------------------
-// App servers: launch template and Auto Scaling group
+// Database: RDS with a standby in the second AZ
+// ---------------------------------------------------------------------------
+
+// Where RDS may place the database. It needs subnets in at least two AZs so the
+// standby can go in a different one from the primary.
+resource "aws_db_subnet_group" "app" {
+  name       = "app-db"
+  subnet_ids = [aws_subnet.private_subnet_az1.id, aws_subnet.private_subnet_az2.id]
+
+  tags = {
+    Name = "app-db"
+  }
+}
+
+resource "aws_db_instance" "app" {
+  identifier     = "app-db"
+  engine         = "mariadb"
+  engine_version = "11.4"
+  instance_class = "db.t3.micro"
+  db_name        = "demo"
+
+  // Every write goes to the primary and to a standby in the other AZ. The standby
+  // takes over if the primary fails; until then it can't be read from.
+  multi_az               = true
+  db_subnet_group_name   = aws_db_subnet_group.app.name
+  vpc_security_group_ids = [aws_security_group.DBServerSG.id]
+
+  // RDS makes up the admin password, stores it in Secrets Manager and changes it
+  // every seven days. Terraform only ever sees the secret's ARN.
+  username                    = "admin"
+  manage_master_user_password = true
+
+  storage_type      = "gp3"
+  allocated_storage = 20
+  storage_encrypted = true
+
+  // Multi-AZ copies mistakes to the standby too, so it doesn't replace backups
+  backup_retention_period = 1
+
+  // Demo only: destroy deletes the data for good. For real data, set this to false
+  // and give final_snapshot_identifier a name.
+  skip_final_snapshot = true
+
+  tags = {
+    Name = "app-db"
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The app's own database login
+//
+// Terraform creates an empty secret. The setup server below makes up the password
+// and writes it here, so it never appears in terraform.tfstate or in user data.
+// ---------------------------------------------------------------------------
+
+resource "aws_secretsmanager_secret" "db_app" {
+  name        = "app-db/app-user"
+  description = "Password of the database user the app servers log in with"
+
+  // Demo only: delete at once, so the name is free for the next apply. The default
+  // keeps a deleted secret recoverable for 30 days.
+  recovery_window_in_days = 0
+}
+
+// ---------------------------------------------------------------------------
+// IAM: which server may read which secret
+// ---------------------------------------------------------------------------
+
+// Both roles are for EC2 instances
+data "aws_iam_policy_document" "ec2_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+// App servers can read the app's password and nothing else
+resource "aws_iam_role" "app_server" {
+  name               = "AppServerRole"
+  assume_role_policy = data.aws_iam_policy_document.ec2_trust.json
+}
+
+data "aws_iam_policy_document" "app_server" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.db_app.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "app_server" {
+  name   = "read-app-password"
+  role   = aws_iam_role.app_server.id
+  policy = data.aws_iam_policy_document.app_server.json
+}
+
+resource "aws_iam_instance_profile" "app_server" {
+  name = "AppServerProfile"
+  role = aws_iam_role.app_server.name
+}
+
+// The setup server can read the admin login and write the app's password
+resource "aws_iam_role" "db_setup" {
+  name               = "DBSetupRole"
+  assume_role_policy = data.aws_iam_policy_document.ec2_trust.json
+}
+
+data "aws_iam_policy_document" "db_setup" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_db_instance.app.master_user_secret[0].secret_arn]
+  }
+
+  statement {
+    actions   = ["secretsmanager:PutSecretValue"]
+    resources = [aws_secretsmanager_secret.db_app.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "db_setup" {
+  name   = "read-admin-write-app-password"
+  role   = aws_iam_role.db_setup.id
+  policy = data.aws_iam_policy_document.db_setup.json
+}
+
+resource "aws_iam_instance_profile" "db_setup" {
+  name = "DBSetupProfile"
+  role = aws_iam_role.db_setup.name
+}
+
+// ---------------------------------------------------------------------------
+// Database setup server
+//
+// RDS has no user data, so something inside the VPC has to create the table and
+// the app's login. This server does that once and shuts itself down, so "stopped"
+// means it worked. If it is still running after ten minutes, a step failed.
+// ---------------------------------------------------------------------------
+
+resource "aws_instance" "db_setup" {
+  ami                    = data.aws_ami.amazon_linux_2023.id
+  instance_type          = "t2.micro"
+  subnet_id              = aws_subnet.private_subnet_az1.id
+  vpc_security_group_ids = [aws_security_group.DBSetupSG.id]
+  iam_instance_profile   = aws_iam_instance_profile.db_setup.name
+
+  // Require IMDSv2, as on the app servers
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  // The connection uses TLS because the new password travels inside the SQL.
+  // REQUIRE SSL holds the app to the same rule every time it logs in.
+  user_data = <<-EOF
+    #!/bin/bash
+    set -euo pipefail
+    dnf install -y mariadb105 jq openssl
+    curl -fsS --retry 5 -o /etc/pki/rds-ca.pem https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem
+
+    until ADMIN=$(aws secretsmanager get-secret-value --region us-east-1 \
+      --secret-id '${aws_db_instance.app.master_user_secret[0].secret_arn}' \
+      --query SecretString --output text); do sleep 10; done
+    APP_PASSWORD=$(openssl rand -hex 24)
+
+    MYSQL_PWD=$(jq -r .password <<<"$ADMIN") mysql \
+      --host='${aws_db_instance.app.address}' --user="$(jq -r .username <<<"$ADMIN")" \
+      --ssl-ca=/etc/pki/rds-ca.pem --ssl-verify-server-cert <<SQL
+    CREATE TABLE IF NOT EXISTS demo.visits (
+      az VARCHAR(20) PRIMARY KEY,
+      total BIGINT NOT NULL
+    );
+    CREATE OR REPLACE USER 'app'@'10.0.%' IDENTIFIED BY '$APP_PASSWORD' REQUIRE SSL;
+    GRANT SELECT, INSERT, UPDATE ON demo.* TO 'app'@'10.0.%';
+    SQL
+
+    aws secretsmanager put-secret-value --region us-east-1 \
+      --secret-id '${aws_secretsmanager_secret.db_app.arn}' \
+      --secret-string "$APP_PASSWORD" > /dev/null
+    shutdown -h now
+  EOF
+
+  tags = {
+    Name = "DBSetup"
+  }
+
+  // A newer Amazon Linux image is no reason to run the setup again: that would
+  // change the app's password under the running servers
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
+  // User data runs once, so everything it needs has to exist before the first boot
+  depends_on = [
+    aws_route.private_nat_access_az1,
+    aws_route_table_association.private_route_table_az1,
+    aws_vpc_endpoint.s3,
+    aws_vpc_security_group_egress_rule.setup_all_out,
+    aws_vpc_security_group_ingress_rule.mysql_from_setup_sg,
+    aws_iam_role_policy.db_setup,
+  ]
+}
+
+// ---------------------------------------------------------------------------
+// App servers: launch template, Auto Scaling group and scaling policy
 // ---------------------------------------------------------------------------
 
 // Look up the newest Amazon Linux 2023 image instead of hard-coding an AMI ID.
@@ -416,35 +647,40 @@ resource "aws_launch_template" "app" {
   instance_type          = "t2.micro"
   vpc_security_group_ids = [aws_security_group.AppServerSG.id]
 
+  // Lets the server read the app's database password from Secrets Manager
+  iam_instance_profile {
+    arn = aws_iam_instance_profile.app_server.arn
+  }
+
+  // Report CPU every minute instead of every five, so the scaling policy reacts sooner
+  monitoring {
+    enabled = true
+  }
+
   // Require IMDSv2: the instance metadata service only answers requests with a token
   metadata_options {
     http_tokens = "required"
   }
 
   // Runs once at first boot:
-  //   1. Install Apache and PHP.
+  //   1. Install Apache and PHP, and fetch the certificates that prove a database
+  //      really is RDS.
   //   2. Ask the metadata service which AZ this server is in.
-  //   3. Give PHP its settings as environment variables. They stay out of the web
-  //      root, so Apache can never serve the password as a file.
-  //   4. Write the demo page. Each request saves a visit to MariaDB, then shows the
-  //      totals per AZ. Both servers show the same numbers because they share the
-  //      database.
+  //   3. Write the demo page. Each request saves a visit to the database, then shows
+  //      the totals per AZ. All servers show the same numbers because they share it.
+  //   4. Start answering, then wait for the setup server to store the password.
+  //   5. Give PHP its settings as environment variables. They stay out of the web
+  //      root, so Apache can never serve the password as a file. The read timeout
+  //      stops a request from hanging when the database goes away mid-query.
   // Launch templates need user data base64 encoded.
   user_data = base64encode(<<-EOF
     #!/bin/bash
     dnf upgrade -y
     dnf install -y httpd php-fpm php-mysqlnd
+    curl -fsS --retry 5 -o /etc/pki/rds-ca.pem https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem
 
     TOKEN=$(curl -s -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" http://169.254.169.254/latest/api/token)
     AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
-
-    install -m 600 /dev/null /etc/php-fpm.d/zz-app.conf
-    cat > /etc/php-fpm.d/zz-app.conf <<CONF
-    [www]
-    env[AZ] = $AZ
-    env[DB_HOST] = ${aws_instance.db_server.private_ip}
-    env[DB_PASSWORD] = ${random_password.db_app.result}
-    CONF
 
     echo '<?php echo "ok";' > /var/www/html/health.php
 
@@ -457,10 +693,11 @@ resource "aws_launch_template" "app" {
             'mysql:host=' . getenv('DB_HOST') . ';dbname=demo;charset=utf8mb4',
             'app',
             getenv('DB_PASSWORD'),
-            [PDO::ATTR_TIMEOUT => 3]
+            [PDO::ATTR_TIMEOUT => 3, PDO::MYSQL_ATTR_SSL_CA => '/etc/pki/rds-ca.pem']
         );
-        $db->prepare('INSERT INTO visits (az) VALUES (?)')->execute([getenv('AZ')]);
-        $rows = $db->query('SELECT az, COUNT(*) AS total FROM visits GROUP BY az ORDER BY az')->fetchAll();
+        // One row per AZ, so each visit costs the same however many came before.
+        $db->prepare('INSERT INTO visits (az, total) VALUES (?, 1) ON DUPLICATE KEY UPDATE total = total + 1')->execute([getenv('AZ')]);
+        $rows = $db->query('SELECT az, total FROM visits ORDER BY az')->fetchAll();
     } catch (PDOException $e) {
         error_log($e->getMessage());
         http_response_code(503);
@@ -488,13 +725,28 @@ resource "aws_launch_template" "app" {
 
     systemctl enable php-fpm httpd
     systemctl start php-fpm httpd
+
+    until DB_PASSWORD=$(aws secretsmanager get-secret-value --region us-east-1 \
+      --secret-id '${aws_secretsmanager_secret.db_app.arn}' \
+      --query SecretString --output text); do sleep 10; done
+
+    install -m 600 /dev/null /etc/php-fpm.d/zz-app.conf
+    cat > /etc/php-fpm.d/zz-app.conf <<CONF
+    [www]
+    env[AZ] = $AZ
+    env[DB_HOST] = ${aws_db_instance.app.address}
+    env[DB_PASSWORD] = $DB_PASSWORD
+    php_value[mysqlnd.net_read_timeout] = 5
+    CONF
+    systemctl restart php-fpm
   EOF
   )
 }
 
 // Keeps at least 2 servers running, balanced across the two private subnets, and
-// replaces any that fail. It starts at 2 and may go up to 4, but nothing raises the
-// count on its own: that would take a scaling policy.
+// replaces any that fail. The scaling policy below moves the count between 2 and 4.
+// There is no desired_capacity here on purpose: Terraform would reset the count to
+// it on every apply and undo whatever the policy had decided.
 resource "aws_autoscaling_group" "app" {
   name                = "app-asg"
   min_size            = 2
@@ -508,9 +760,26 @@ resource "aws_autoscaling_group" "app" {
   health_check_type         = "ELB"
   health_check_grace_period = 300
 
+  // Installing packages keeps a new server's CPU busy. Leave it out of the average
+  // until it has settled, or the group would scale out because it scaled out.
+  default_instance_warmup = 300
+
+  // Publish the server count to CloudWatch, to chart next to CPU (no charge)
+  enabled_metrics = ["GroupInServiceInstances"]
+
   launch_template {
     id      = aws_launch_template.app.id
     version = aws_launch_template.app.latest_version
+  }
+
+  // A new launch template version only applies to servers launched after it. This
+  // replaces the running ones too, keeping at least half in service.
+  instance_refresh {
+    strategy = "Rolling"
+
+    preferences {
+      min_healthy_percentage = 50
+    }
   }
 
   tag {
@@ -531,58 +800,20 @@ resource "aws_autoscaling_group" "app" {
   ]
 }
 
-// ---------------------------------------------------------------------------
-// Database
-// ---------------------------------------------------------------------------
+// Works like a thermostat: adds servers when average CPU stays above 50%, removes
+// them when it stays well below. AWS creates and manages the two alarms it needs.
+resource "aws_autoscaling_policy" "cpu" {
+  name                   = "cpu-50-percent"
+  autoscaling_group_name = aws_autoscaling_group.app.name
+  policy_type            = "TargetTrackingScaling"
 
-// The password the app servers use to log in to MariaDB. Letters and numbers only,
-// so it needs no escaping in the scripts.
-// shortcut: it is stored in plain text in terraform.tfstate and user data, use Secrets Manager for real data
-resource "random_password" "db_app" {
-  length  = 32
-  special = false
-}
+  target_tracking_configuration {
+    target_value = 50
 
-// MariaDB on a single server in us-east-1a, reachable only from the app servers.
-// At first boot it creates the demo database, its table, and an "app" user that can
-// only log in from inside the VPC and only read and add rows.
-// shortcut: one database in one AZ is still a single point of failure, use RDS Multi-AZ for real data
-resource "aws_instance" "db_server" {
-  ami                    = data.aws_ami.amazon_linux_2023.id
-  instance_type          = "t2.micro"
-  subnet_id              = aws_subnet.private_subnet_az1.id
-  vpc_security_group_ids = [aws_security_group.DBServerSG.id]
-
-  user_data = <<-EOF
-    #!/bin/bash
-    dnf upgrade -y
-    dnf install -y mariadb105-server
-    systemctl start mariadb
-    systemctl enable mariadb
-
-    mysql <<'SQL'
-    CREATE DATABASE demo;
-    CREATE TABLE demo.visits (
-      id INT AUTO_INCREMENT PRIMARY KEY,
-      az VARCHAR(20) NOT NULL,
-      visited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE USER 'app'@'10.0.%' IDENTIFIED BY '${random_password.db_app.result}';
-    GRANT SELECT, INSERT ON demo.* TO 'app'@'10.0.%';
-    SQL
-  EOF
-
-  tags = {
-    Name = "DBServer"
+    predefined_metric_specification {
+      predefined_metric_type = "ASGAverageCPUUtilization"
+    }
   }
-
-  // Same reason as the Auto Scaling group: outbound access has to exist before boot
-  depends_on = [
-    aws_route.private_nat_access_az1,
-    aws_route_table_association.private_route_table_az1,
-    aws_vpc_endpoint.s3,
-    aws_vpc_security_group_egress_rule.db_all_out,
-  ]
 }
 
 // ---------------------------------------------------------------------------
